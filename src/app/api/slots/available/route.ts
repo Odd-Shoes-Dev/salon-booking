@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSalonByDomain, getSalonBySubdomain } from '@/lib/tenants';
 import { getAvailableSlots } from '@/lib/slots';
+import { isOnlineBookingEnabled, onlineBookingClosedResponse } from '@/lib/bookingSettings';
 
 // GET /api/slots/available?date=YYYY-MM-DD&serviceDuration=60&staffId=optional-uuid
 export async function GET(request: NextRequest) {
@@ -24,6 +25,7 @@ export async function GET(request: NextRequest) {
       ? await getSalonByDomain(host)
       : await getSalonBySubdomain(subdomain);
     if (!salon) return NextResponse.json({ error: 'Salon not found' }, { status: 404 });
+    if (!(await isOnlineBookingEnabled(salon.id))) return onlineBookingClosedResponse();
 
     const slots = await getAvailableSlots(salon.id, date, duration, staffId);
     return NextResponse.json(slots);

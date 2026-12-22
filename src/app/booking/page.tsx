@@ -1,6 +1,7 @@
 import { headers } from 'next/headers';
 import { notFound } from 'next/navigation';
 import { getSalonByDomain, getSalonBySubdomain } from '@/lib/tenants';
+import { isOnlineBookingEnabled } from '@/lib/bookingSettings';
 import { sql } from '@/lib/db';
 import BookingForm from './BookingForm';
 import type { Service } from '@/types';
@@ -30,6 +31,14 @@ export default async function BookingPage() {
     ORDER BY s.category NULLS LAST, s.name
   `;
 
-  return <BookingForm salon={salon} initialServices={services as Service[]} />;
+  const onlineBookingEnabled = await isOnlineBookingEnabled(salon.id);
+
+  return (
+    <BookingForm
+      salon={salon}
+      initialServices={services as Service[]}
+      initialBookingEnabled={onlineBookingEnabled}
+    />
+  );
 }
 

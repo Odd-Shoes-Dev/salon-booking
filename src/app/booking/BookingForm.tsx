@@ -6,6 +6,7 @@ import Link from 'next/link';
 import toast from 'react-hot-toast';
 import type { Salon, Service } from '@/types';
 import { CLIENT_PORTAL_VISIBLE } from '@/lib/featureFlags';
+import { ONLINE_BOOKING_CLOSED_MESSAGE } from '@/lib/bookingSettings';
 
 interface Worker   { id: string; name: string }
 interface TimeSlot { startTime: string; endTime: string }
@@ -107,10 +108,22 @@ function timesOverlap(a: TimeSlot, b: TimeSlot): boolean {
 interface Props {
   salon: Salon;
   initialServices: Service[];
+  initialBookingEnabled: boolean;
 }
 
-export default function BookingForm({ salon, initialServices }: Props) {
+export default function BookingForm({ salon, initialServices, initialBookingEnabled }: Props) {
   const router = useRouter();
+
+  // Online Booking toggle in the salon system. Starts from the server-rendered
+  // setting, and also flips live if the salon switches it off mid-visit.
+  const [bookingClosed, setBookingClosed] = useState(!initialBookingEnabled);
+  const markIfClosed = useCallback((res: Response, data: any) => {
+    if (res.status === 403 || data?.onlineBookingClosed) {
+      setBookingClosed(true);
+      return true;
+    }
+    return false;
+  }, []);
 
   // Draft restoration (sessionStorage) happens in an effect below, never in
   // these initial values — reading sessionStorage during the initial render
@@ -177,8 +190,11 @@ export default function BookingForm({ salon, initialServices }: Props) {
   // after picking the date and a staff member.
   useEffect(() => {
     fetch('/api/workers/closed-days')
-      .then(r => r.ok ? r.json() : null)
-      .then(d => setClosedDays(Array.isArray(d?.closedDays) ? d.closedDays : []))
+      .then(async r => {
+        const d = await r.json();
+        if (markIfClosed(r, d)) return;
+        setClosedDays(Array.isArray(d?.closedDays) ? d.closedDays : []);
+      })
       .catch(() => {});
   }, []);
 
@@ -327,9 +343,13 @@ export default function BookingForm({ salon, initialServices }: Props) {
     if (step !== 2 || !date) return;
     setLoadingWorkers(true);
     fetch(`/api/workers/available?date=${date}`)
-      .then(r => r.json())
-      .then(d => { setWorkers(Array.isArray(d) ? d : []); setLoadingWorkers(false); })
-      .catch(() => setLoadingWorkers(false));
+      .then(async r => {
+        const d = await r.json();
+        if (markIfClosed(r, d)) return;
+        setWorkers(Array.isArray(d) ? d : []);
+      })
+      .catch(() => {})
+      .finally(() => setLoadingWorkers(false));
   }, [step, date]);
 
   // Fetch slots per line; re-fetch when date or that line's own staff changes
@@ -340,16 +360,18 @@ export default function BookingForm({ salon, initialServices }: Props) {
       setLines(prev => prev.map((l, i) => i === idx ? { ...l, loadingSlots: true } : l));
       const url = `/api/slots/available?date=${date}&serviceDuration=${line.service.duration_minutes}${line.worker ? `&staffId=${line.worker.id}` : ''}`;
       fetch(url)
-        .then(r => r.json())
-        .then(d => {
+        .then(async r => {
+          const d = await r.json();
+          if (markIfClosed(r, d)) return;
           const fresh: TimeSlot[] = Array.isArray(d) ? d : [];
           setLines(prev => prev.map((l, i) => {
             if (i !== idx) return l;
             const keepSlot = l.slot && fresh.some(s => s.startTime === l.slot!.startTime);
-            return { ...l, slots: fresh, loadingSlots: false, slot: keepSlot ? l.slot : null };
+            return { ...l, slots: fresh, slot: keepSlot ? l.slot : null };
           }));
         })
-        .catch(() => setLines(prev => prev.map((l, i) => i === idx ? { ...l, loadingSlots: false } : l)));
+        .catch(() => {})
+        .finally(() => setLines(prev => prev.map((l, i) => i === idx ? { ...l, loadingSlots: false } : l)));
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, date, lineDeps]);
@@ -403,6 +425,11 @@ export default function BookingForm({ salon, initialServices }: Props) {
         }),
       });
       const data = await res.json();
+      if (markIfClosed(res, data)) {
+        toast.error(data.error ?? ONLINE_BOOKING_CLOSED_MESSAGE);
+        setLoading(false);
+        return;
+      }
       if (data.requiresVerification) {
         setNeedsVerification(true);
         setLoading(false);
@@ -419,7 +446,7 @@ export default function BookingForm({ salon, initialServices }: Props) {
       toast.error('Network error. Please try again.');
       setLoading(false);
     }
-  }, [date, lines, name, phone, notes, router]);
+  }, [date, lines, name, phone, notes, router, markIfClosed]);
 
   const handleSubmit = useCallback(() => {
     if (!date || !allLinesReady || !name.trim() || !phone.trim()) {
@@ -473,6 +500,46 @@ export default function BookingForm({ salon, initialServices }: Props) {
 
   const inputClass = 'w-full px-4 py-3 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[var(--brand)] text-slate-900 bg-white';
   const labelClass = 'block text-sm font-medium text-slate-700 mb-2';
+
+  // Online booking switched off — all hooks above still run unconditionally.
+  if (bookingClosed) {
+    return (
+      <div className="min-h-screen bg-slate-50">
+        <div className="bg-white border-b border-slate-200 px-4 py-4">
+          <div className="max-w-lg mx-auto flex items-center gap-3">
+            {salon.logo_url && (
+              <img src={salon.logo_url} alt={salon.name} className="h-11 w-11 rounded-lg object-contain border border-slate-100 bg-white" />
+            )}
+            <div>
+              <h1 className="text-xl font-semibold text-slate-900">{salon.name}</h1>
+              {salon.phone && (
+                <p className="text-sm text-slate-500 mt-0.5">
+                  Call <a href={`tel:${salon.phone}`} className="text-[var(--brand)]">{salon.phone}</a> to book.
+                </p>
+              )}
+              <Link href="/bookings/check" className="block text-sm text-[var(--brand)] font-medium mt-0.5">
+                Check Booking
+              </Link>
+            </div>
+          </div>
+        </div>
+        <div className="max-w-lg mx-auto px-4 py-12">
+          <div className="bg-white rounded-xl shadow-sm border border-slate-100 p-6 text-center space-y-3">
+            <h2 className="text-lg font-semibold text-slate-900">Online booking is temporarily closed</h2>
+            <p className="text-sm text-slate-500">
+              We&apos;re not accepting new bookings online right now.
+              {salon.phone
+                ? <> Please call <a href={`tel:${salon.phone}`} className="text-[var(--brand)] font-medium">{salon.phone}</a> and we&apos;ll be happy to help.</>
+                : ' Please contact us directly to book.'}
+            </p>
+            <Link href="/bookings/check" className="inline-block text-sm text-[var(--brand)] font-medium">
+              Check or manage an existing booking →
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50">

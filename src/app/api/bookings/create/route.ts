@@ -5,6 +5,7 @@ import { generateBookingNumber } from '@/lib/slots';
 import { sendBookingConfirmationSms, sendNewBookingAlertSms } from '@/lib/sms';
 import { getCurrentClient } from '@/lib/auth';
 import { REQUIRE_PHONE_VERIFICATION } from '@/lib/featureFlags';
+import { isOnlineBookingEnabled, onlineBookingClosedResponse } from '@/lib/bookingSettings';
 
 interface ServiceLine {
   service_id: string;
@@ -42,6 +43,7 @@ export async function POST(request: NextRequest) {
       ? await getSalonByDomain(host)
       : await getSalonBySubdomain(subdomain);
     if (!salon) return NextResponse.json({ error: 'Salon not found' }, { status: 404 });
+    if (!(await isOnlineBookingEnabled(salon.id))) return onlineBookingClosedResponse();
 
     // Link this booking to a real client:
     //  - Logged in (OTP-verified session)         -> use that client, no further checks.

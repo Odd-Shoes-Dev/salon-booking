@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { sql } from '@/lib/db';
 import { getSalonByDomain, getSalonBySubdomain } from '@/lib/tenants';
+import { isOnlineBookingEnabled, onlineBookingClosedResponse } from '@/lib/bookingSettings';
 
 // GET /api/workers/closed-days
 // Returns which weekdays (0=Sun..6=Sat) the salon is structurally closed on —
@@ -17,6 +18,7 @@ export async function GET(request: NextRequest) {
       ? await getSalonByDomain(host)
       : await getSalonBySubdomain(subdomain);
     if (!salon) return NextResponse.json({ error: 'Salon not found' }, { status: 404 });
+    if (!(await isOnlineBookingEnabled(salon.id))) return onlineBookingClosedResponse();
 
     const [{ cnt }] = await sql`
       SELECT COUNT(*) AS cnt FROM staff_schedules WHERE salon_id = ${salon.id}

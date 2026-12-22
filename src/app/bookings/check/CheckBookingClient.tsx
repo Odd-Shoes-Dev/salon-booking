@@ -2,6 +2,7 @@
 
 import { useState, useCallback } from 'react';
 import toast from 'react-hot-toast';
+import { ONLINE_BOOKING_CLOSED_MESSAGE } from '@/lib/bookingSettings';
 import Link from 'next/link';
 import type { Salon } from '@/types';
 
@@ -90,6 +91,16 @@ export default function CheckBookingClient({ salon }: Props) {
   const [workers,        setWorkers]        = useState<Worker[]>([]);
   const [loadingWorkers, setLoadingWorkers]  = useState(false);
 
+  // Online booking switched off in salon settings (blocks rescheduling too)
+  const [bookingClosed, setBookingClosed] = useState(false);
+  const markIfClosed = useCallback((res: Response, data: any) => {
+    if (res.status === 403 || data?.onlineBookingClosed) {
+      setBookingClosed(true);
+      return true;
+    }
+    return false;
+  }, []);
+
   // Download as image
   const [downloadingImage, setDownloadingImage] = useState(false);
 
@@ -143,12 +154,14 @@ export default function CheckBookingClient({ salon }: Props) {
     try {
       const res = await fetch(`/api/workers/available?date=${d}`);
       const data = await res.json();
+      if (markIfClosed(res, data)) return;
       setWorkers(Array.isArray(data) ? data : []);
     } catch {
       setWorkers([]);
+    } finally {
+      setLoadingWorkers(false);
     }
-    setLoadingWorkers(false);
-  }, []);
+  }, [markIfClosed]);
 
   const loadSlotsForDate = useCallback(async (d: string, staffId: string) => {
     if (!booking || !d) return;
@@ -160,12 +173,14 @@ export default function CheckBookingClient({ salon }: Props) {
       const staffParam = staffId !== 'any' ? `&staffId=${staffId}` : '';
       const res = await fetch(`/api/slots/available?date=${d}&serviceDuration=${duration}${staffParam}`);
       const data = await res.json();
+      if (markIfClosed(res, data)) return;
       setAvailableSlots(Array.isArray(data) ? data : []);
     } catch {
       toast.error('Failed to load slots.');
+    } finally {
+      setLoadingSlots(false);
     }
-    setLoadingSlots(false);
-  }, [booking]);
+  }, [booking, markIfClosed]);
 
   const handleReschedule = useCallback(async () => {
     if (!booking || !newSlot || !newDate) return;
@@ -183,6 +198,11 @@ export default function CheckBookingClient({ salon }: Props) {
         }),
       });
       const data = await res.json();
+      if (markIfClosed(res, data)) {
+        toast.error(data.error ?? ONLINE_BOOKING_CLOSED_MESSAGE);
+        setRescheduling(false);
+        return;
+      }
       if (!res.ok) { toast.error(data.error ?? 'Failed to reschedule'); setRescheduling(false); return; }
       toast.success('Booking rescheduled!');
       setBooking(prev => prev ? {
@@ -200,7 +220,7 @@ export default function CheckBookingClient({ salon }: Props) {
       toast.error('Network error.');
     }
     setRescheduling(false);
-  }, [booking, newDate, newSlot, phone, selectedStaffId]);
+  }, [booking, newDate, newSlot, phone, selectedStaffId, markIfClosed]);
 
   const downloadBookingImage = useCallback(async () => {
     if (!booking) return;
@@ -410,6 +430,11 @@ export default function CheckBookingClient({ salon }: Props) {
           <div className="bg-white rounded-xl w-full max-w-md shadow-xl max-h-[90vh] flex flex-col">
             <h3 className="text-base font-semibold text-slate-900 p-6 pb-4 shrink-0">Reschedule Booking</h3>
             <div className="px-6 overflow-y-auto flex-1">
+            {bookingClosed && (
+              <p className="mb-4 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3">
+                {ONLINE_BOOKING_CLOSED_MESSAGE} Existing bookings can still be checked or cancelled here.
+              </p>
+            )}
             <div className="mb-4">
               <label className={labelClass}>New Date</label>
               <input
