@@ -124,27 +124,34 @@ async function sendSms(to: string, text: string, title = 'Salon Notification'): 
 export async function sendBookingConfirmationSms(params: {
   customerPhone: string;
   customerName: string;
-  bookingNumber: string;
   salonName: string;
   bookingDate: string;  // e.g. 'Friday, May 16 2026'
-  startTime: string;    // e.g. '2:00 PM'
-  serviceName: string;
+  status: 'pending' | 'confirmed';
+  bookings: { bookingNumber: string; serviceName: string; staffName: string; startTime: string; price: number }[];
   appUrl: string;
 }): Promise<void> {
-  const { customerPhone, customerName, bookingNumber, salonName, bookingDate, startTime, serviceName, appUrl } = params;
+  const { customerPhone, customerName, salonName, bookingDate, status, bookings, appUrl } = params;
+  const bookingDetails = bookings.map(booking => {
+    const [hour, minute] = booking.startTime.slice(0, 5).split(':').map(Number);
+    const time = `${hour % 12 || 12}:${String(minute).padStart(2, '0')} ${hour >= 12 ? 'PM' : 'AM'}`;
+    return `Ref: ${booking.bookingNumber}\n${booking.serviceName} with ${booking.staffName} at ${time} - UGX ${booking.price.toLocaleString()}.`;
+  }).join('\n');
+  const statusMessage = status === 'confirmed'
+    ? `Your booking at ${salonName} is CONFIRMED.`
+    : `Your booking request at ${salonName} has been received and is pending salon confirmation.`;
   const text =
-    `Hi ${customerName}! Your booking at ${salonName} is received.\n` +
-    `Ref: ${bookingNumber}\n` +
-    `${serviceName} on ${bookingDate} at ${startTime}.\n` +
+    `Hi ${customerName}! ${statusMessage}\n` +
+    `${bookingDate}\n${bookingDetails}\n` +
     `Check/manage: ${appUrl}/bookings/check\n` +
-    `Save your Ref No. and the phone number you used!`;
-  await sendSms(customerPhone, text, 'Booking Confirmation');
+    `Save your booking reference(s) and the phone number you used!`;
+  await sendSms(customerPhone, text, status === 'confirmed' ? 'Booking Confirmed' : 'Booking Request Received');
 }
 
 /** SMS to salon owner when a new self-booking arrives */
 export async function sendNewBookingAlertSms(params: {
   ownerPhone: string;
   customerName: string;
+  status: 'pending' | 'confirmed';
   /** The name they typed on the form, only passed when it differs from customerName (an existing client's name on file). */
   bookedAsName?: string;
   customerPhone: string;
@@ -153,9 +160,10 @@ export async function sendNewBookingAlertSms(params: {
   startTime: string;
   serviceName: string;
 }): Promise<void> {
-  const { ownerPhone, customerName, bookedAsName, customerPhone, bookingNumber, bookingDate, startTime, serviceName } = params;
+  const { ownerPhone, customerName, status, bookedAsName, customerPhone, bookingNumber, bookingDate, startTime, serviceName } = params;
   const text =
     `New self-booking!\n` +
+    `Status: ${status === 'confirmed' ? 'Confirmed automatically' : 'Pending your approval'}.\n` +
     `Ref: ${bookingNumber}\n` +
     `Client: ${customerName} (${customerPhone})\n` +
     (bookedAsName ? `Booked as: ${bookedAsName}\n` : '') +

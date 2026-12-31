@@ -23,10 +23,15 @@ export async function getAvailableSlots(
   // 1. Booking settings — fallback working hours only, used when a staff member
   // has no schedule row for this day (same defaults as the main system).
   const [settings] = await sql`
-    SELECT working_hours_start, working_hours_end, buffer_minutes, min_advance_minutes
+    SELECT is_enabled, working_hours_start, working_hours_end,
+           buffer_minutes, min_advance_minutes
     FROM booking_settings
     WHERE salon_id = ${salonId}
   `;
+
+  // Public online booking switched off in salon settings (defense in depth —
+  // the public routes also return an explicit 403 when closed).
+  if (settings?.is_enabled === false) return [];
 
   const fallbackStart = settings?.working_hours_start ?? '07:00';
   const fallbackEnd    = settings?.working_hours_end   ?? '23:00';
@@ -68,14 +73,26 @@ export async function getAvailableSlots(
     return h * 60 + m;
   };
 
+  // A closing time of 00:00 means midnight / end of day (24:00), not the start
+  // of the day — otherwise a salon set to close at 00:00 gets zero slots.
+  // Also handles overnight windows (e.g. 22:00 → 02:00) as ending next day.
+  const toEndMin = (end: string, startMin: number) => {
+    const endMin = toMin(end);
+    if (endMin === 0) return 24 * 60;
+    return endMin < startMin ? endMin + 24 * 60 : endMin;
+  };
+
   const eligibleStaff = (staffRows as { id: string; name: string; start_time: string | null; end_time: string | null; is_available: boolean | null }[])
     .filter(st => st.is_available !== false) // explicitly off today → excluded; no schedule row → still eligible
-    .map(st => ({
-      id: st.id,
-      name: st.name,
-      startMin: toMin(st.start_time ?? fallbackStart),
-      endMin:   toMin(st.end_time   ?? fallbackEnd),
-    }));
+    .map(st => {
+      const startMin = toMin(st.start_time ?? fallbackStart);
+      return {
+        id: st.id,
+        name: st.name,
+        startMin,
+        endMin: toEndMin(st.end_time ?? fallbackEnd, startMin),
+      };
+    });
 
   if (eligibleStaff.length === 0) return [];
 

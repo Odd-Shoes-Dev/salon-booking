@@ -1,15 +1,34 @@
+import { randomUUID } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { sql } from '@/lib/db';
 import { getSalonByDomain, getSalonBySubdomain } from '@/lib/tenants';
-import { generateBookingNumber } from '@/lib/slots';
+import { getAvailableSlots } from '@/lib/slots';
 import { sendBookingConfirmationSms, sendNewBookingAlertSms } from '@/lib/sms';
 import { getCurrentClient } from '@/lib/auth';
 import { REQUIRE_PHONE_VERIFICATION } from '@/lib/featureFlags';
+import { isOnlineBookingEnabled, onlineBookingClosedResponse } from '@/lib/bookingSettings';
 
 interface ServiceLine {
   service_id: string;
   staff_id?: string | null;
   start_time: string;
+}
+
+interface PreparedBooking {
+  id: string;
+  serviceId: string;
+  serviceName: string;
+  staffId: string;
+  staffName: string;
+  branchId: string | null;
+  startTime: string;
+  endTime: string;
+  price: number;
+}
+
+function timeToMinutes(time: string): number {
+  const [hours, minutes] = time.slice(0, 5).split(':').map(Number);
+  return hours * 60 + minutes;
 }
 
 // POST /api/bookings/create  — no auth required
@@ -26,7 +45,7 @@ export async function POST(request: NextRequest) {
 
     // Input validation
     if (!guest_name?.trim() || !guest_phone?.trim() || !booking_date || serviceLines.length === 0 ||
-        serviceLines.some(l => !l.service_id || !l.start_time)) {
+        serviceLines.some(l => !l.service_id || typeof l.start_time !== 'string' || !l.start_time)) {
       return NextResponse.json({ error: 'All required fields must be provided.' }, { status: 400 });
     }
     if (guest_name.length > 100 || guest_phone.length > 30) {
@@ -42,6 +61,7 @@ export async function POST(request: NextRequest) {
       ? await getSalonByDomain(host)
       : await getSalonBySubdomain(subdomain);
     if (!salon) return NextResponse.json({ error: 'Salon not found' }, { status: 404 });
+    if (!(await isOnlineBookingEnabled(salon.id))) return onlineBookingClosedResponse();
 
     // Link this booking to a real client:
     //  - Logged in (OTP-verified session)         -> use that client, no further checks.
@@ -92,8 +112,14 @@ export async function POST(request: NextRequest) {
 
     // Minimum advance notice — configurable per salon (booking_settings.min_advance_minutes),
     // checked precisely in East Africa Time regardless of server timezone.
-    const [settings] = await sql`SELECT min_advance_minutes FROM booking_settings WHERE salon_id = ${salon.id}`;
+    const [settings] = await sql`
+      SELECT min_advance_minutes, buffer_minutes, auto_confirm_bookings
+      FROM booking_settings WHERE salon_id = ${salon.id}
+    `;
     const minAdvance = settings?.min_advance_minutes ?? 60;
+    const bufferMinutes = Number(settings?.buffer_minutes ?? 15);
+    const bookingStatus: 'pending' | 'confirmed' =
+      settings?.auto_confirm_bookings === true ? 'confirmed' : 'pending';
 
     const now = new Date();
     const localNow  = new Date(now.toLocaleString('en-US', { timeZone: 'Africa/Nairobi' }));
@@ -134,7 +160,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const createdBookings: { bookingNumber: string; serviceName: string; staffName: string; startTime: string; endTime: string; price: number }[] = [];
+    const preparedBookings: PreparedBooking[] = [];
 
     for (const line of serviceLines) {
       // Verify service belongs to this salon
@@ -144,86 +170,136 @@ export async function POST(request: NextRequest) {
       `;
       if (!service) return NextResponse.json({ error: 'Service not found.' }, { status: 404 });
 
-      const [sh, sm] = line.start_time.split(':').map(Number);
+      const startTime = line.start_time.slice(0, 5);
+      const [sh, sm] = startTime.split(':').map(Number);
       const endMinutes = sh * 60 + sm + service.duration_minutes;
       const end_time = `${String(Math.floor(endMinutes / 60)).padStart(2, '0')}:${String(endMinutes % 60).padStart(2, '0')}`;
 
-      // Verify staff belongs to this salon — or auto-assign one if "Any Staff" selected
-      let worker: { id: string; name: string; branch_id: string | null } | null = null;
-      if (line.staff_id) {
-        const [found] = await sql`
-          SELECT id, name, branch_id FROM workers
-          WHERE id = ${line.staff_id} AND salon_id = ${salon.id} AND is_active = true
-        `;
-        if (!found) return NextResponse.json({ error: 'Staff member not found.' }, { status: 404 });
-        worker = found as { id: string; name: string; branch_id: string | null };
-      } else {
-        // Pick any active worker who is free at this time
-        const [found] = await sql`
-          SELECT id, name, branch_id FROM workers
-          WHERE salon_id = ${salon.id} AND is_active = true
-            AND id NOT IN (
-              SELECT staff_id FROM bookings
-              WHERE salon_id    = ${salon.id}
-                AND booking_date = ${booking_date}
-                AND status IN ('pending', 'confirmed')
-                AND start_time < ${end_time}
-                AND end_time   > ${line.start_time}
-            )
-          ORDER BY name
-          LIMIT 1
-        `;
-        if (!found) return NextResponse.json({ error: `No staff available for ${service.name} at that time. Please try a different slot.` }, { status: 409 });
-        worker = found as { id: string; name: string; branch_id: string | null };
-      }
-
-      // Check slot is still free for the assigned staff (prevent race condition,
-      // and prevent two lines in this same request double-booking one staff member)
-      const conflict = await sql`
-        SELECT id FROM bookings
-        WHERE salon_id    = ${salon.id}
-          AND staff_id    = ${worker.id}
-          AND booking_date = ${booking_date}
-          AND status IN ('pending', 'confirmed')
-          AND start_time < ${end_time}
-          AND end_time   > ${line.start_time}
-      `;
-      if (conflict.length > 0) {
+      const availableSlots = await getAvailableSlots(
+        salon.id,
+        booking_date,
+        service.duration_minutes,
+        line.staff_id ?? undefined
+      );
+      const requestedSlot = availableSlots.find(slot => slot.startTime === startTime);
+      if (!requestedSlot) {
         return NextResponse.json(
-          { error: `The slot for ${service.name} was just taken. Please pick another time.` },
+          { error: `The selected time for ${service.name} is no longer available. Please choose another slot.` },
           { status: 409 }
         );
       }
 
-      const bookingNumber = await generateBookingNumber(salon.id, salon.subdomain ?? subdomain);
+      const worker = requestedSlot.availableStaff.find(candidate =>
+        !preparedBookings.some(previous => {
+          if (previous.staffId !== candidate.id) return false;
+          const previousStart = timeToMinutes(previous.startTime);
+          const previousEnd = timeToMinutes(previous.endTime);
+          const requestedStart = timeToMinutes(startTime);
+          const requestedEnd = timeToMinutes(end_time);
+          return requestedStart < previousEnd + bufferMinutes &&
+            requestedEnd + bufferMinutes > previousStart;
+        })
+      );
+      if (!worker) {
+        return NextResponse.json(
+          { error: `No staff member can take ${service.name} at that time. Please choose another time or staff member.` },
+          { status: 409 }
+        );
+      }
 
-      // Create booking — branch_id is inferred from the assigned worker's branch
-      const [booking] = await sql`
-        INSERT INTO bookings (
-          salon_id, branch_id, client_id, guest_name, guest_phone,
-          staff_id, service_id,
-          booking_date, start_time, end_time,
-          status, notes, booking_number
-        ) VALUES (
-          ${salon.id}, ${worker.branch_id}, ${clientId}, ${guest_name.trim()}, ${guest_phone.trim()},
-          ${worker.id}, ${line.service_id},
-          ${booking_date}, ${line.start_time}, ${end_time},
-          'pending', ${notes?.trim() || null}, ${bookingNumber}
-        )
-        RETURNING booking_number
+      const [workerDetails] = await sql`
+        SELECT id, name, branch_id FROM workers
+        WHERE id = ${worker.id} AND salon_id = ${salon.id} AND is_active = true
       `;
+      if (!workerDetails) {
+        return NextResponse.json({ error: 'Staff member not found.' }, { status: 404 });
+      }
 
-      createdBookings.push({
-        bookingNumber: booking.booking_number,
+      preparedBookings.push({
+        id: randomUUID(),
+        serviceId: service.id,
         serviceName: service.name,
-        staffName: worker.name,
-        startTime: line.start_time,
+        staffId: workerDetails.id,
+        staffName: workerDetails.name,
+        branchId: workerDetails.branch_id,
+        startTime,
         endTime: end_time,
         price: Number(service.price),
       });
     }
 
-    // Send SMS notifications once, summarizing every service booked (non-blocking)
+    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const slug = (salon.subdomain ?? subdomain).toUpperCase().slice(0, 6);
+    const bookingNumberPrefix = `${slug}-${today}-`;
+    const requestedBookings = JSON.stringify(preparedBookings.map(booking => ({
+      id: booking.id,
+      staff_id: booking.staffId,
+      start_time: booking.startTime,
+      end_time: booking.endTime,
+    })));
+
+    // Serialize online booking creation per salon. Each insert checks every
+    // requested slot against existing bookings; the request inserts all lines
+    // or none if any slot was taken while the customer was completing the form.
+    const insertQueries = preparedBookings.map(booking => sql`
+      WITH requested AS (
+        SELECT * FROM jsonb_to_recordset(${requestedBookings}::jsonb)
+          AS r(id uuid, staff_id uuid, start_time time, end_time time)
+      ),
+      next_sequence AS (
+        SELECT COUNT(*) + 1 AS seq
+        FROM bookings
+        WHERE salon_id = ${salon.id}
+          AND booking_number LIKE ${bookingNumberPrefix + '%'}
+      )
+      INSERT INTO bookings (
+        id, salon_id, branch_id, client_id, guest_name, guest_phone,
+        staff_id, service_id, booking_date, start_time, end_time,
+        status, notes, booking_number
+      )
+      SELECT
+        ${booking.id}, ${salon.id}, ${booking.branchId}, ${clientId},
+        ${guest_name.trim()}, ${guest_phone.trim()},
+        ${booking.staffId}, ${booking.serviceId}, ${booking_date},
+        ${booking.startTime}, ${booking.endTime},
+        ${bookingStatus}, ${notes?.trim() || null},
+        ${bookingNumberPrefix} || LPAD(next_sequence.seq::text, 3, '0')
+      FROM next_sequence
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM requested r
+        JOIN bookings b
+          ON b.salon_id = ${salon.id}
+         AND b.booking_date = ${booking_date}
+         AND b.staff_id = r.staff_id
+         AND b.status IN ('pending', 'confirmed')
+         AND NOT EXISTS (SELECT 1 FROM requested own WHERE own.id = b.id)
+        WHERE (${booking_date}::date + r.start_time) <
+              (b.booking_date + b.end_time + (${bufferMinutes} * INTERVAL '1 minute'))
+          AND (${booking_date}::date + r.end_time + (${bufferMinutes} * INTERVAL '1 minute')) >
+              (b.booking_date + b.start_time)
+      )
+      RETURNING id, booking_number
+    `);
+
+    const transactionResults = await sql.transaction([
+      sql`SELECT pg_advisory_xact_lock(73041, hashtext(${salon.id}))`,
+      ...insertQueries,
+    ]);
+    const insertedRows = transactionResults.slice(1).map(rows => rows[0]);
+    if (insertedRows.length !== preparedBookings.length || insertedRows.some(row => !row)) {
+      return NextResponse.json(
+        { error: 'A selected time was just taken. Please choose another slot.' },
+        { status: 409 }
+      );
+    }
+
+    const createdBookings = preparedBookings.map((booking, index) => ({
+      ...booking,
+      bookingNumber: insertedRows[index].booking_number as string,
+    }));
+
+    // Send the customer each service's reference, assigned staff member and time.
     const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? '';
     const formattedDate = new Date(booking_date + 'T12:00:00').toLocaleDateString('en-GB', {
       weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
@@ -232,14 +308,19 @@ export async function POST(request: NextRequest) {
     const firstTime = createdBookings[0].startTime.slice(0, 5);
     const refSummary = createdBookings.map(b => b.bookingNumber).join(', ');
 
-    sendBookingConfirmationSms({
+    await sendBookingConfirmationSms({
       customerPhone: guest_phone.trim(),
       customerName: guest_name.trim(),
-      bookingNumber: refSummary,
       salonName: salon.name,
       bookingDate: formattedDate,
-      startTime: firstTime,
-      serviceName: serviceSummary,
+      status: bookingStatus,
+      bookings: createdBookings.map(({ bookingNumber, serviceName, staffName, startTime, price }) => ({
+        bookingNumber,
+        serviceName,
+        staffName,
+        startTime,
+        price,
+      })),
       appUrl,
     });
 
@@ -253,6 +334,7 @@ export async function POST(request: NextRequest) {
       sendNewBookingAlertSms({
         ownerPhone: salon.phone,
         customerName: primaryName,
+        status: bookingStatus,
         bookedAsName,
         customerPhone: guest_phone.trim(),
         bookingNumber: refSummary,
@@ -265,10 +347,17 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       bookingNumbers: createdBookings.map(b => b.bookingNumber),
       bookingNumber: createdBookings[0].bookingNumber, // legacy single-booking consumers
-      status: 'pending',
+      status: bookingStatus,
       salonName: salon.name,
       salonPhone: salon.phone,
-      bookings: createdBookings,
+      bookings: createdBookings.map(({ bookingNumber, serviceName, staffName, startTime, endTime, price }) => ({
+        bookingNumber,
+        serviceName,
+        staffName,
+        startTime,
+        endTime,
+        price,
+      })),
       bookingDate: booking_date,
       guestName: guest_name.trim(),
       guestPhone: guest_phone.trim(),

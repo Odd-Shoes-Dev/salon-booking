@@ -4,6 +4,7 @@ import { getSalonByDomain, getSalonBySubdomain } from '@/lib/tenants';
 import { getAvailableSlots } from '@/lib/slots';
 import { hoursUntilEAT } from '@/lib/time';
 import { sendRescheduleConfirmationSms, sendRescheduleAlertSms } from '@/lib/sms';
+import { isOnlineBookingEnabled, onlineBookingClosedResponse } from '@/lib/bookingSettings';
 
 // POST /api/bookings/[bookingNumber]/reschedule
 // Body: { guest_phone, new_date, new_start_time, new_end_time, new_staff_id? }
@@ -32,6 +33,7 @@ export async function POST(
       ? await getSalonByDomain(host)
       : await getSalonBySubdomain(subdomain);
     if (!salon) return NextResponse.json({ error: 'Salon not found' }, { status: 404 });
+    if (!(await isOnlineBookingEnabled(salon.id))) return onlineBookingClosedResponse();
 
     // Verify ownership
     // ::text casts matter here — the Neon driver returns plain date/time
