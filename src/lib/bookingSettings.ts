@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
 import { sql } from '@/lib/db';
+import { ONLINE_BOOKING_CLOSED_MESSAGE } from '@/lib/bookingMessages';
 
-export const ONLINE_BOOKING_CLOSED_MESSAGE =
-  'Online booking is currently closed. Please call us to book an appointment.';
+export { ONLINE_BOOKING_CLOSED_MESSAGE } from '@/lib/bookingMessages';
 
 /**
  * Whether the public booking site is accepting new bookings.

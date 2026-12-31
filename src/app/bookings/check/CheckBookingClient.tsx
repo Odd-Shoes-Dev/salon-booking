@@ -2,7 +2,7 @@
 
 import { useState, useCallback } from 'react';
 import toast from 'react-hot-toast';
-import { ONLINE_BOOKING_CLOSED_MESSAGE } from '@/lib/bookingSettings';
+import { ONLINE_BOOKING_CLOSED_MESSAGE } from '@/lib/bookingMessages';
 import Link from 'next/link';
 import type { Salon } from '@/types';
 

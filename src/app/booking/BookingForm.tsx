@@ -6,7 +6,7 @@ import Link from 'next/link';
 import toast from 'react-hot-toast';
 import type { Salon, Service } from '@/types';
 import { CLIENT_PORTAL_VISIBLE } from '@/lib/featureFlags';
-import { ONLINE_BOOKING_CLOSED_MESSAGE } from '@/lib/bookingSettings';
+import { ONLINE_BOOKING_CLOSED_MESSAGE } from '@/lib/bookingMessages';
 
 interface Worker   { id: string; name: string }
 interface TimeSlot { startTime: string; endTime: string }

@@ -126,8 +126,12 @@ Self-bookings require a minimum lead time before the appointment, configurable p
 
 ## Auto-Confirm Logic
 
-Currently all self-bookings start as `pending`. The main salon system staff confirm them.  
-Slot conflict is prevented by a DB query before insert.
+Online bookings are `pending` by default and require staff confirmation. A salon can enable
+`booking_settings.auto_confirm_bookings` in Settings → Booking to confirm website bookings
+immediately. The public booking API decides the status server-side, rechecks availability at
+creation time, and sends the customer an SMS with each service, staff member, time, and reference.
+The confirmation page reflects the status stored on the booking. This option does not change
+bookings entered by staff in the salon system.
 
 ---
 
